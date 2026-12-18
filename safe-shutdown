@@ -1,0 +1,1416 @@
+#!/usr/bin/python3
+"""
+safe-shutdown / safe-reboot:
+Gracefully stops all running Docker containers (grouped by Compose stack)
+before shutting down or rebooting the host.
+
+Install as /usr/local/bin/safe-shutdown and symlink /usr/local/bin/safe-reboot -> safe-shutdown.
+The default power action is inferred from the invoked command name.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import syslog
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+
+# Ensure UTF-8 output even when sudo strips LANG/LC_ALL to C/POSIX
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]")
+SPINNER = "|/-\\"
+DEFAULT_STOP_TIMEOUT = 10
+STANDALONE_STACK = "standalone"
+TICK_INTERVAL = 0.1
+SYNC_START = "\x1b[?2026h"
+SYNC_END = "\x1b[?2026l"
+CURSOR_HIDE = "\x1b[?25l"
+CURSOR_SHOW = "\x1b[?25h"
+
+
+class Palette:
+    def __init__(self, enabled: bool) -> None:
+        if enabled:
+            self.rst = "\x1b[0m"
+            self.bold = "\x1b[1m"
+            self.dim = "\x1b[2m"
+            self.red = "\x1b[1;31m"
+            self.grn = "\x1b[1;32m"
+            self.ylw = "\x1b[1;33m"
+            self.blu = "\x1b[1;34m"
+            self.mag = "\x1b[1;35m"
+            self.cyn = "\x1b[1;36m"
+            self.wht = "\x1b[1;37m"
+        else:
+            self.rst = self.bold = self.dim = ""
+            self.red = self.grn = self.ylw = self.blu = self.mag = self.cyn = self.wht = ""
+
+
+@dataclass
+class ContainerInfo:
+    cid: str
+    name: str
+    stop_timeout: int = DEFAULT_STOP_TIMEOUT
+    restart_policy: str = ""
+    project: str = ""
+    service: str = ""
+    depends_on: List[str] = field(default_factory=list)
+
+    @property
+    def stack_name(self) -> str:
+        return self.project or STANDALONE_STACK
+
+
+@dataclass
+class StackGroup:
+    name: str
+    containers: List[ContainerInfo]
+
+
+@dataclass
+class StopResult:
+    container: ContainerInfo
+    status: str  # "OK", "KILLED", "FAIL"
+    duration: float
+    exit_code: Optional[int] = None
+    detail: str = ""
+
+
+def visible_len(text: str) -> int:
+    return len(ANSI_RE.sub("", text))
+
+
+def clip_ansi(text: str, max_width: int, rst: str = "\x1b[0m") -> str:
+    """Clip a string containing ANSI SGR codes to at most max_width visible cells."""
+    if max_width <= 0:
+        return ""
+    if visible_len(text) <= max_width:
+        return text
+
+    out: List[str] = []
+    vis = 0
+    pos = 0
+    has_ansi = False
+    limit = max(0, max_width - 1) if max_width > 1 else max_width
+
+    for match in ANSI_RE.finditer(text):
+        chunk = text[pos : match.start()]
+        if chunk:
+            remaining = limit - vis
+            if remaining <= 0:
+                break
+            if len(chunk) <= remaining:
+                out.append(chunk)
+                vis += len(chunk)
+            else:
+                out.append(chunk[:remaining])
+                vis += remaining
+                break
+        out.append(match.group(0))
+        has_ansi = True
+        pos = match.end()
+    else:
+        tail = text[pos:]
+        if tail and vis < limit:
+            out.append(tail[: limit - vis])
+
+    if max_width > 1:
+        out.append("…")
+    if has_ansi and rst:
+        out.append(rst)
+    return "".join(out)
+
+
+def term_size() -> Tuple[int, int]:
+    sz = shutil.get_terminal_size(fallback=(80, 24))
+    return max(20, sz.columns), max(3, sz.lines)
+
+
+class LiveRenderer:
+    """ANSI renderer for a live block at the bottom of output."""
+
+    def __init__(self, enabled: bool, rst: str) -> None:
+        self.enabled = enabled
+        self.rst = rst
+        self.live_lines = 0
+        self._cursor_hidden = False
+
+    def __enter__(self) -> "LiveRenderer":
+        if self.enabled:
+            sys.stdout.write(CURSOR_HIDE)
+            sys.stdout.flush()
+            self._cursor_hidden = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._cursor_hidden:
+            sys.stdout.write(f"{self.rst}{CURSOR_SHOW}")
+            sys.stdout.flush()
+            self._cursor_hidden = False
+
+    def update(self, lines: List[str], permanent: Optional[List[str]] = None) -> None:
+        if not self.enabled:
+            if permanent:
+                for line in permanent:
+                    sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+            return
+
+        cols, rows = term_size()
+        max_w = max(10, cols - 1)
+        buf: List[str] = [SYNC_START]
+
+        if self.live_lines > 0:
+            up = min(self.live_lines - 1, max(0, rows - 1))
+            if up > 0:
+                buf.append(f"\r\x1b[{up}A")
+            else:
+                buf.append("\r")
+
+        if permanent:
+            for line in permanent:
+                buf.append("\x1b[2K")
+                buf.append(clip_ansi(line, max_w, self.rst))
+                buf.append("\n")
+
+        # Never allow the live block itself to exceed terminal height - 1
+        max_live = max(1, rows - 1)
+        display_lines = lines
+        if len(display_lines) > max_live:
+            display_lines = display_lines[: max_live - 1] + [display_lines[-1]]
+
+        for idx, line in enumerate(display_lines):
+            buf.append("\x1b[2K")
+            buf.append(clip_ansi(line, max_w, self.rst))
+            if idx < len(display_lines) - 1:
+                buf.append("\n")
+
+        buf.append("\x1b[J")
+        buf.append(SYNC_END)
+        self.live_lines = len(display_lines)
+        sys.stdout.write("".join(buf))
+        sys.stdout.flush()
+
+    def finish(self, final_lines: Optional[List[str]] = None) -> None:
+        if not self.enabled:
+            if final_lines:
+                for line in final_lines:
+                    sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+            return
+        self.update(lines=[], permanent=final_lines or [])
+
+
+def format_duration(seconds: float, decimals: int = 2) -> str:
+    return f"{seconds:.{decimals}f}s"
+
+
+def format_progress_bar(
+    done: int,
+    total: int,
+    elapsed: float,
+    pal: Palette,
+    *,
+    final: bool = False,
+    spinner_char: str = "",
+) -> str:
+    cols, _ = term_size()
+    pct = 100 if (final or total == 0) else (done * 100 // total)
+    time_label = "Total time" if final else "Elapsed"
+    time_color = pal.grn if final else pal.mag
+    time_str = format_duration(elapsed, decimals=2 if final else 1)
+    spin_suffix = f" {pal.ylw}{spinner_char}{pal.rst}" if (spinner_char and not final) else ""
+
+    suffix = f" {pal.ylw}{pct:3d}%{pal.rst} ({done}/{total}) | {time_label}: {time_color}{time_str}{pal.rst}{spin_suffix}"
+    suffix_vis = visible_len(suffix)
+
+    avail_for_bar = cols - 1 - suffix_vis - 2  # 2 for [ ]
+    if avail_for_bar < 6:
+        return suffix.lstrip()
+
+    width = min(20, avail_for_bar)
+    filled = width if (final or total == 0) else (done * width // total)
+    empty = width - filled
+    bar = f"[{pal.grn}{'█' * filled}{pal.rst}{pal.blu}{'░' * empty}{pal.rst}]"
+    return f"{bar}{suffix}"
+
+
+def format_stack_header(
+    group: StackGroup,
+    done: int,
+    results: List[StopResult],
+    pal: Palette,
+    *,
+    active: bool = False,
+) -> str:
+    g_total = len(group.containers)
+    has_fail = any(r.status == "FAIL" for r in results)
+    has_kill = any(r.status == "KILLED" for r in results)
+
+    if done == g_total:
+        if has_fail:
+            cnt_color = pal.red
+        elif has_kill:
+            cnt_color = pal.ylw
+        else:
+            cnt_color = pal.grn
+    elif active or done > 0:
+        cnt_color = pal.ylw
+    else:
+        cnt_color = pal.dim
+
+    return f"  {pal.wht}{group.name}{pal.rst}  {cnt_color}({done}/{g_total}){pal.rst}"
+
+
+def format_stack_collapsed(group: StackGroup, results: List[StopResult], pal: Palette) -> str:
+    """Compact one-line summary for a finished stack when terminal height is tight."""
+    g_total = len(group.containers)
+    failed = sum(1 for r in results if r.status == "FAIL")
+    killed = sum(1 for r in results if r.status == "KILLED")
+    ok = g_total - failed - killed
+    max_dur = max((r.duration for r in results), default=0.0)
+
+    parts: List[str] = []
+    if failed:
+        parts.append(f"{pal.red}{failed} FAIL{pal.rst}")
+    if killed:
+        parts.append(f"{pal.ylw}{killed} KILLED{pal.rst}")
+    if not parts:
+        status_str = f"{pal.grn}{ok}/{g_total} OK ({format_duration(max_dur)}){pal.rst}"
+    else:
+        detail = ", ".join(parts)
+        status_str = f"{ok}/{g_total} OK, {detail} ({format_duration(max_dur)})"
+
+    return f"  {pal.wht}{group.name}{pal.rst}  {status_str}"
+
+
+def tree_branch(is_last: bool, pal: Palette) -> str:
+    glyph = "└─" if is_last else "├─"
+    return f"  {pal.dim}{glyph}{pal.rst}"
+
+
+def format_tree_result(res: StopResult, name_pad: int, is_last: bool, pal: Palette) -> str:
+    branch = tree_branch(is_last, pal)
+    name_col = f"{res.container.name:<{name_pad}}"
+    dur = format_duration(res.duration, decimals=2)
+    if res.status == "OK":
+        return f"{branch} {pal.cyn}{name_col}{pal.rst}  {pal.grn}OK ({dur}){pal.rst}"
+    if res.status == "KILLED":
+        reason = res.detail or "SIGKILL"
+        return f"{branch} {pal.cyn}{name_col}{pal.rst}  {pal.ylw}KILLED ({reason}, {dur}){pal.rst}"
+    detail = f": {res.detail}" if res.detail else ""
+    return f"{branch} {pal.cyn}{name_col}{pal.rst}  {pal.red}FAIL ({dur}{detail}){pal.rst}"
+
+
+def format_tree_active(
+    c: ContainerInfo,
+    name_pad: int,
+    elapsed: float,
+    spin_char: str,
+    effective_timeout: int,
+    is_last: bool,
+    pal: Palette,
+) -> str:
+    branch = tree_branch(is_last, pal)
+    name_col = f"{c.name:<{name_pad}}"
+    ratio = (elapsed / effective_timeout) if effective_timeout > 0 else 0.0
+    if ratio >= 0.90:
+        t_color = pal.red
+    elif ratio >= 0.75:
+        t_color = pal.ylw
+    else:
+        t_color = pal.mag
+
+    if effective_timeout != DEFAULT_STOP_TIMEOUT or elapsed >= 5.0 or ratio >= 0.75:
+        timer = f"[{t_color}{elapsed:.1f}s{pal.rst}{pal.dim}/{effective_timeout}s{pal.rst}]"
+    else:
+        timer = f"[{t_color}{elapsed:.1f}s{pal.rst}]"
+    return f"{branch} {pal.cyn}{name_col}{pal.rst}  {pal.ylw}{spin_char}{pal.rst} {timer}"
+
+
+def plain_log(msg: str) -> None:
+    ts = time.strftime("%H:%M:%S")
+    sys.stdout.write(f"[{ts}] {msg}\n")
+    sys.stdout.flush()
+
+
+def write_syslog(ident: str, level: int, msg: str) -> None:
+    try:
+        syslog.openlog(ident=ident, facility=syslog.LOG_DAEMON)
+        syslog.syslog(level, msg)
+        syslog.closelog()
+    except Exception:
+        pass
+
+
+def parse_depends_on(raw: str) -> List[str]:
+    if not raw:
+        return []
+    deps: List[str] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        svc = item.split(":", 1)[0].strip()
+        if svc:
+            deps.append(svc)
+    return deps
+
+
+def order_by_reverse_dependencies(containers: List[ContainerInfo]) -> List[ContainerInfo]:
+    """
+    Order containers so that Compose dependents stop BEFORE the services they depend on.
+    Preserves original relative order when there is no dependency constraint.
+    Handles cycles gracefully without failing.
+    """
+    if len(containers) <= 1:
+        return list(containers)
+
+    svc_map: Dict[Tuple[str, str], int] = {}
+    for idx, c in enumerate(containers):
+        if c.project and c.service:
+            svc_map[(c.project, c.service)] = idx
+
+    adj: Dict[int, List[int]] = {i: [] for i in range(len(containers))}
+    indegree: Dict[int, int] = {i: 0 for i in range(len(containers))}
+
+    for idx, c in enumerate(containers):
+        if not c.project:
+            continue
+        for dep_svc in c.depends_on:
+            dep_idx = svc_map.get((c.project, dep_svc))
+            if dep_idx is not None and dep_idx != idx and dep_idx not in adj[idx]:
+                adj[idx].append(dep_idx)
+                indegree[dep_idx] += 1
+
+    ready = [i for i in range(len(containers)) if indegree[i] == 0]
+    order: List[int] = []
+
+    while ready:
+        ready.sort()
+        node = ready.pop(0)
+        order.append(node)
+        for nxt in adj[node]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+
+    if len(order) < len(containers):
+        seen = set(order)
+        for i in range(len(containers)):
+            if i not in seen:
+                order.append(i)
+
+    return [containers[i] for i in order]
+
+
+def group_into_stacks(containers: List[ContainerInfo]) -> List[StackGroup]:
+    """
+    Group containers by Compose project (named stacks alphabetically, 'standalone' last),
+    applying reverse-dependency ordering inside each stack.
+    """
+    buckets: Dict[str, List[ContainerInfo]] = {}
+    for c in containers:
+        buckets.setdefault(c.stack_name, []).append(c)
+
+    stack_names = sorted(k for k in buckets if k != STANDALONE_STACK)
+    if STANDALONE_STACK in buckets:
+        stack_names.append(STANDALONE_STACK)
+
+    return [
+        StackGroup(name=name, containers=order_by_reverse_dependencies(buckets[name]))
+        for name in stack_names
+    ]
+
+
+def fetch_running_containers(docker_bin: str) -> Tuple[List[ContainerInfo], Optional[str]]:
+    """Query running Docker containers and their metadata in two fast read-only calls."""
+    try:
+        ps = subprocess.run(
+            [docker_bin, "ps", "-q"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return [], "Docker daemon timed out responding to 'docker ps'"
+    except OSError as exc:
+        return [], f"Failed to execute docker: {exc}"
+
+    if ps.returncode != 0:
+        err = (ps.stderr or ps.stdout).strip().splitlines()
+        return [], err[0] if err else f"docker ps failed (exit {ps.returncode})"
+
+    cids = [line.strip() for line in ps.stdout.splitlines() if line.strip()]
+    if not cids:
+        return [], None
+
+    try:
+        insp = subprocess.run(
+            [docker_bin, "inspect", *cids],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except subprocess.TimeoutExpired:
+        return [], "Docker daemon timed out responding to 'docker inspect'"
+    except OSError as exc:
+        return [], f"Failed to inspect containers: {exc}"
+
+    if insp.returncode != 0:
+        ps_names = subprocess.run(
+            [docker_bin, "ps", "--format", "{{.ID}}\t{{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if ps_names.returncode != 0:
+            err = (insp.stderr or insp.stdout).strip().splitlines()
+            return [], err[0] if err else f"docker inspect failed (exit {insp.returncode})"
+        fallback: List[ContainerInfo] = []
+        for line in ps_names.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) == 2:
+                fallback.append(ContainerInfo(cid=parts[0].strip(), name=parts[1].strip()))
+        return fallback, None
+
+    try:
+        data = json.loads(insp.stdout)
+    except json.JSONDecodeError as exc:
+        return [], f"Failed to parse docker inspect JSON: {exc}"
+
+    containers: List[ContainerInfo] = []
+    for item in data:
+        cid = item.get("Id", "")
+        name = item.get("Name", "").lstrip("/") or cid[:12]
+        cfg = item.get("Config") or {}
+        host_cfg = item.get("HostConfig") or {}
+        labels = cfg.get("Labels") or {}
+        stop_to = cfg.get("StopTimeout")
+        stop_timeout = int(stop_to) if isinstance(stop_to, int) and stop_to > 0 else DEFAULT_STOP_TIMEOUT
+        restart_policy = ((host_cfg.get("RestartPolicy") or {}).get("Name") or "").strip()
+        containers.append(
+            ContainerInfo(
+                cid=cid,
+                name=name,
+                stop_timeout=stop_timeout,
+                restart_policy=restart_policy,
+                project=(labels.get("com.docker.compose.project") or "").strip(),
+                service=(labels.get("com.docker.compose.service") or "").strip(),
+                depends_on=parse_depends_on((labels.get("com.docker.compose.depends_on") or "").strip()),
+            )
+        )
+    return containers, None
+
+
+def inspect_post_stop(docker_bin: str, c: ContainerInfo) -> Tuple[Optional[int], bool, bool]:
+    """
+    Returns (exit_code, still_running, oom_killed).
+    If the container was auto-removed (--rm), returns (None, False, False).
+    """
+    try:
+        proc = subprocess.run(
+            [
+                docker_bin,
+                "inspect",
+                "--format",
+                "{{.State.ExitCode}} {{.State.Running}} {{.State.OOMKilled}}",
+                c.name,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return None, False, False
+
+    if proc.returncode != 0:
+        return None, False, False
+
+    parts = proc.stdout.strip().split()
+    if len(parts) < 3:
+        return None, False, False
+    try:
+        exit_code = int(parts[0])
+    except ValueError:
+        exit_code = None
+    still_running = parts[1].lower() == "true"
+    oom_killed = parts[2].lower() == "true"
+    return exit_code, still_running, oom_killed
+
+
+def evaluate_stop(
+    docker_bin: str,
+    c: ContainerInfo,
+    rc: int,
+    stderr_text: str,
+    duration: float,
+) -> StopResult:
+    exit_code, still_running, oom_killed = inspect_post_stop(docker_bin, c)
+    if rc != 0:
+        if not still_running and exit_code is not None:
+            return StopResult(c, "OK", duration, exit_code)
+        reason = stderr_text.strip().splitlines()
+        msg = reason[0] if reason else f"exit {rc}"
+        return StopResult(c, "FAIL", duration, exit_code, msg)
+
+    if still_running:
+        return StopResult(c, "FAIL", duration, exit_code, "still running")
+
+    if exit_code == 137:
+        detail = "OOM" if oom_killed else "SIGKILL"
+        return StopResult(c, "KILLED", duration, exit_code, detail)
+
+    return StopResult(c, "OK", duration, exit_code)
+
+
+class StopTask:
+    """Wraps either a real `docker stop` subprocess or a non-destructive dry-run simulation."""
+
+    def __init__(
+        self,
+        docker_bin: str,
+        container: ContainerInfo,
+        timeout_override: Optional[int],
+        dry_run: bool,
+        sim_duration: float = 0.0,
+    ) -> None:
+        self.docker_bin = docker_bin
+        self.container = container
+        self.timeout_override = timeout_override
+        self.dry_run = dry_run
+        self.sim_duration = sim_duration
+        self.start_time = time.monotonic()
+        self.proc: Optional[subprocess.Popen[str]] = None
+        self.finished = False
+        self.result: Optional[StopResult] = None
+
+        if not dry_run:
+            cmd = [docker_bin, "stop"]
+            if timeout_override is not None:
+                cmd.extend(["-t", str(timeout_override)])
+            cmd.append(container.name)
+            self.proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+    @property
+    def effective_timeout(self) -> int:
+        if self.timeout_override is not None:
+            return self.timeout_override
+        return self.container.stop_timeout
+
+    def elapsed(self, now: Optional[float] = None) -> float:
+        return max(0.0, (now if now is not None else time.monotonic()) - self.start_time)
+
+    def poll(self, now: float) -> Optional[StopResult]:
+        if self.finished:
+            return self.result
+
+        if self.dry_run:
+            el = self.elapsed(now)
+            if el >= self.sim_duration:
+                self.finished = True
+                self.result = StopResult(self.container, "OK", el, exit_code=0)
+                return self.result
+            return None
+
+        assert self.proc is not None
+        rc = self.proc.poll()
+        if rc is None:
+            return None
+
+        duration = self.elapsed(now)
+        stderr_text = ""
+        try:
+            _, stderr_text = self.proc.communicate(timeout=1)
+        except Exception:
+            pass
+        self.finished = True
+        self.result = evaluate_stop(
+            self.docker_bin,
+            self.container,
+            rc,
+            stderr_text or "",
+            duration,
+        )
+        return self.result
+
+    def terminate(self) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=1)
+            except Exception:
+                pass
+
+
+def dry_run_sim_duration(c: ContainerInfo, index: int) -> float:
+    """Fast, realistic-looking simulated stop duration for --dry-run testing."""
+    if c.stop_timeout >= 60:
+        return 1.6
+    if c.stop_timeout >= 25:
+        return 1.1
+    return 0.25 + (index % 5) * 0.15
+
+
+def run_sequential(
+    docker_bin: str,
+    groups: List[StackGroup],
+    *,
+    timeout_override: Optional[int],
+    dry_run: bool,
+    interactive: bool,
+    pal: Palette,
+    cancelled_ref: List[bool],
+) -> Tuple[List[StopResult], float]:
+    all_containers = [c for g in groups for c in g.containers]
+    total = len(all_containers)
+    name_pad = min(24, max((len(c.name) for c in all_containers), default=10))
+    all_results: List[StopResult] = []
+    global_start = time.monotonic()
+    spin_idx = 0
+    global_idx = 0
+
+    if interactive:
+        prefix = f"{pal.ylw}[DRY RUN]{pal.rst} " if dry_run else ""
+        hdr = f"{prefix}{pal.grn}Stopping {total} container{'s' if total != 1 else ''}...{pal.rst}"
+        sys.stdout.write(clip_ansi(hdr, term_size()[0] - 1, pal.rst) + "\n\n")
+        sys.stdout.flush()
+    else:
+        prefix = "[DRY RUN] " if dry_run else ""
+        plain_log(f"{prefix}Stopping {total} container{'s' if total != 1 else ''} (sequential)...")
+
+    with LiveRenderer(interactive, pal.rst) as ui:
+        for g_idx, group in enumerate(groups):
+            if cancelled_ref[0]:
+                break
+
+            g_total = len(group.containers)
+            g_results: List[StopResult] = []
+            is_last_group = g_idx == len(groups) - 1
+
+            if not interactive:
+                plain_log(f"[{group.name}] ({g_total} container{'s' if g_total != 1 else ''})")
+
+            # Check if this stack's live tree fits cleanly in the terminal viewport
+            _, cur_rows = term_size()
+            stack_fits = interactive and (g_total + 3 <= cur_rows)
+
+            if interactive and not stack_fits:
+                # Commit static stack header above, then scroll containers one by one
+                hdr_line = format_stack_header(group, 0, [], pal, active=True)
+                ui.update(
+                    lines=[format_progress_bar(len(all_results), total, time.monotonic() - global_start, pal)],
+                    permanent=[hdr_line],
+                )
+
+            for c_idx, c in enumerate(group.containers):
+                if cancelled_ref[0]:
+                    break
+
+                is_last_in_group = c_idx == g_total - 1
+                task = StopTask(
+                    docker_bin,
+                    c,
+                    timeout_override,
+                    dry_run=dry_run,
+                    sim_duration=dry_run_sim_duration(c, global_idx),
+                )
+                global_idx += 1
+
+                while True:
+                    now = time.monotonic()
+                    res = task.poll(now)
+                    if res is not None:
+                        g_results.append(res)
+                        all_results.append(res)
+                        res_line = format_tree_result(res, name_pad, is_last_in_group, pal)
+                        if not interactive:
+                            status_txt = res.status if not res.detail else f"{res.status}: {res.detail}"
+                            plain_log(f"  {c.name}: {status_txt} ({format_duration(res.duration)})")
+                        elif stack_fits:
+                            # If stack just finished, commit the entire stack cleanly to scrollback
+                            if len(g_results) == g_total:
+                                perm_stack = [format_stack_header(group, g_total, g_results, pal)]
+                                for ri, r in enumerate(g_results):
+                                    perm_stack.append(
+                                        format_tree_result(r, name_pad, ri == g_total - 1, pal)
+                                    )
+                                perm_stack.append("")
+                                if is_last_group:
+                                    final_bar = format_progress_bar(
+                                        total, total, now - global_start, pal, final=True
+                                    )
+                                    perm_stack.append(final_bar)
+                                    ui.finish(final_lines=perm_stack)
+                                else:
+                                    bar = format_progress_bar(len(all_results), total, now - global_start, pal)
+                                    ui.update(lines=[bar], permanent=perm_stack)
+                            else:
+                                # Keep current stack live while moving to next container
+                                live = [format_stack_header(group, len(g_results), g_results, pal, active=True)]
+                                for ri, r in enumerate(g_results):
+                                    live.append(format_tree_result(r, name_pad, False, pal))
+                                live.append("")
+                                live.append(format_progress_bar(len(all_results), total, now - global_start, pal))
+                                ui.update(lines=live)
+                        else:
+                            # Short-terminal streaming mode for this oversized stack
+                            perm = [res_line]
+                            if len(g_results) == g_total:
+                                perm.append("")
+                                if is_last_group:
+                                    perm.append(
+                                        format_progress_bar(total, total, now - global_start, pal, final=True)
+                                    )
+                                    ui.finish(final_lines=perm)
+                                else:
+                                    bar = format_progress_bar(len(all_results), total, now - global_start, pal)
+                                    ui.update(lines=[bar], permanent=perm)
+                            else:
+                                bar = format_progress_bar(len(all_results), total, now - global_start, pal)
+                                ui.update(lines=[bar], permanent=perm)
+                        break
+
+                    if cancelled_ref[0]:
+                        task.terminate()
+                        if interactive:
+                            ui.finish()
+                        break
+
+                    if interactive:
+                        spin_char = SPINNER[spin_idx % len(SPINNER)]
+                        spin_idx += 1
+                        active_line = format_tree_active(
+                            c,
+                            name_pad,
+                            task.elapsed(now),
+                            spin_char,
+                            task.effective_timeout,
+                            is_last_in_group,
+                            pal,
+                        )
+                        bar_line = format_progress_bar(len(all_results), total, now - global_start, pal)
+
+                        # Re-check viewport height in case user shrunk terminal mid-stack
+                        if stack_fits:
+                            _, rows_now = term_size()
+                            if len(g_results) + 4 > rows_now:
+                                stack_fits = False
+                                perm_flush = [format_stack_header(group, len(g_results), g_results, pal, active=True)]
+                                for ri, r in enumerate(g_results):
+                                    perm_flush.append(format_tree_result(r, name_pad, False, pal))
+                                ui.update(lines=[active_line, bar_line], permanent=perm_flush)
+                            else:
+                                live = [format_stack_header(group, len(g_results), g_results, pal, active=True)]
+                                for ri, r in enumerate(g_results):
+                                    live.append(format_tree_result(r, name_pad, False, pal))
+                                live.append(active_line)
+                                live.append("")
+                                live.append(bar_line)
+                                ui.update(lines=live)
+                        else:
+                            ui.update(lines=[active_line, bar_line])
+
+                    time.sleep(TICK_INTERVAL)
+
+                if cancelled_ref[0]:
+                    break
+
+    return all_results, time.monotonic() - global_start
+
+
+def build_parallel_full_tree(
+    groups: List[StackGroup],
+    tasks_by_name: Dict[str, StopTask],
+    results_by_name: Dict[str, StopResult],
+    name_pad: int,
+    now: float,
+    spin_char: str,
+    pal: Palette,
+    *,
+    collapse_finished: bool = False,
+) -> List[str]:
+    lines: List[str] = []
+    for g_idx, group in enumerate(groups):
+        g_total = len(group.containers)
+        g_results = [results_by_name[c.name] for c in group.containers if c.name in results_by_name]
+        g_done = len(g_results)
+
+        if collapse_finished and g_done == g_total:
+            lines.append(format_stack_collapsed(group, g_results, pal))
+        else:
+            lines.append(
+                format_stack_header(group, g_done, g_results, pal, active=(g_done < g_total))
+            )
+            for c_idx, c in enumerate(group.containers):
+                is_last = c_idx == g_total - 1
+                res = results_by_name.get(c.name)
+                if res is not None:
+                    lines.append(format_tree_result(res, name_pad, is_last, pal))
+                else:
+                    t = tasks_by_name[c.name]
+                    lines.append(
+                        format_tree_active(
+                            c, name_pad, t.elapsed(now), spin_char, t.effective_timeout, is_last, pal
+                        )
+                    )
+        if g_idx < len(groups) - 1:
+            lines.append("")
+    return lines
+
+
+def build_parallel_compact_frame(
+    groups: List[StackGroup],
+    tasks_by_name: Dict[str, StopTask],
+    results_by_name: Dict[str, StopResult],
+    name_pad: int,
+    now: float,
+    spin_char: str,
+    max_body_rows: int,
+    pal: Palette,
+) -> List[str]:
+    """
+    Build a height-bounded tree view for short terminals:
+    - Completed stacks auto-collapse to 1-line summaries.
+    - Active stacks show their header + active containers, gracefully capping lines
+      with an overflow note so the live block NEVER exceeds terminal height.
+    """
+    # Try collapsing only finished stacks first
+    collapsed = build_parallel_full_tree(
+        groups,
+        tasks_by_name,
+        results_by_name,
+        name_pad,
+        now,
+        spin_char,
+        pal,
+        collapse_finished=True,
+    )
+    if len(collapsed) <= max_body_rows:
+        return collapsed
+
+    # Still too tall: show collapsed finished stacks + active containers only (capped to fit)
+    lines: List[str] = []
+    finished_groups: List[StackGroup] = []
+    active_groups: List[StackGroup] = []
+    for g in groups:
+        if all(c.name in results_by_name for c in g.containers):
+            finished_groups.append(g)
+        else:
+            active_groups.append(g)
+
+    for g in finished_groups:
+        g_results = [results_by_name[c.name] for c in g.containers]
+        lines.append(format_stack_collapsed(g, g_results, pal))
+
+    for g in active_groups:
+        g_results = [results_by_name[c.name] for c in g.containers if c.name in results_by_name]
+        lines.append(format_stack_header(g, len(g_results), g_results, pal, active=True))
+        active_cs = [c for c in g.containers if c.name not in results_by_name]
+        for idx, c in enumerate(active_cs):
+            t = tasks_by_name[c.name]
+            lines.append(
+                format_tree_active(
+                    c, name_pad, t.elapsed(now), spin_char, t.effective_timeout, idx == len(active_cs) - 1, pal
+                )
+            )
+
+    if len(lines) <= max_body_rows:
+        return lines
+
+    if max_body_rows <= 1:
+        remaining = sum(1 for c in tasks_by_name if c not in results_by_name)
+        return [f"  {pal.dim}{remaining} container{'s' if remaining != 1 else ''} still stopping...{pal.rst}"]
+
+    hidden = len(lines) - (max_body_rows - 1)
+    return lines[: max_body_rows - 1] + [f"  {pal.dim}... +{hidden} more line{'s' if hidden != 1 else ''}{pal.rst}"]
+
+
+def run_parallel(
+    docker_bin: str,
+    groups: List[StackGroup],
+    *,
+    timeout_override: Optional[int],
+    dry_run: bool,
+    interactive: bool,
+    pal: Palette,
+    cancelled_ref: List[bool],
+) -> Tuple[List[StopResult], float]:
+    all_containers = [c for g in groups for c in g.containers]
+    total = len(all_containers)
+    name_pad = min(24, max((len(c.name) for c in all_containers), default=10))
+    global_start = time.monotonic()
+
+    if interactive:
+        prefix = f"{pal.ylw}[DRY RUN]{pal.rst} " if dry_run else ""
+        hdr = f"{prefix}{pal.ylw}Stopping {total} container{'s' if total != 1 else ''} (quick)...{pal.rst}"
+        sys.stdout.write(clip_ansi(hdr, term_size()[0] - 1, pal.rst) + "\n\n")
+        sys.stdout.flush()
+    else:
+        prefix = "[DRY RUN] " if dry_run else ""
+        plain_log(f"{prefix}Stopping {total} container{'s' if total != 1 else ''} in parallel (quick mode)...")
+
+    tasks: List[StopTask] = [
+        StopTask(
+            docker_bin,
+            c,
+            timeout_override,
+            dry_run=dry_run,
+            sim_duration=dry_run_sim_duration(c, idx),
+        )
+        for idx, c in enumerate(all_containers)
+    ]
+    tasks_by_name: Dict[str, StopTask] = {t.container.name: t for t in tasks}
+    results_by_name: Dict[str, StopResult] = {}
+    spin_idx = 0
+
+    with LiveRenderer(interactive, pal.rst) as ui:
+        while len(results_by_name) < total:
+            if cancelled_ref[0]:
+                for t in tasks:
+                    t.terminate()
+                if interactive:
+                    ui.finish()
+                break
+
+            now = time.monotonic()
+            newly_done: List[StopResult] = []
+            for t in tasks:
+                if t.container.name not in results_by_name:
+                    res = t.poll(now)
+                    if res is not None:
+                        results_by_name[t.container.name] = res
+                        newly_done.append(res)
+
+            done_count = len(results_by_name)
+            all_done = done_count == total
+
+            if not interactive:
+                for res in newly_done:
+                    status_txt = res.status if not res.detail else f"{res.status}: {res.detail}"
+                    plain_log(
+                        f"  [{res.container.stack_name}] {res.container.name}: {status_txt} ({format_duration(res.duration)})"
+                    )
+            else:
+                spin_char = SPINNER[spin_idx % len(SPINNER)]
+                spin_idx += 1
+
+                if all_done:
+                    # Always commit the complete final tree + single 100% bar into scrollback
+                    final_tree = build_parallel_full_tree(
+                        groups,
+                        tasks_by_name,
+                        results_by_name,
+                        name_pad,
+                        now,
+                        spin_char,
+                        pal,
+                        collapse_finished=False,
+                    )
+                    final_tree.append("")
+                    final_tree.append(
+                        format_progress_bar(total, total, now - global_start, pal, final=True)
+                    )
+                    ui.finish(final_lines=final_tree)
+                else:
+                    _, cur_rows = term_size()
+                    # Budget: 1 blank line + 1 progress bar + 1 safety row
+                    max_body = max(1, cur_rows - 3)
+                    full_tree = build_parallel_full_tree(
+                        groups,
+                        tasks_by_name,
+                        results_by_name,
+                        name_pad,
+                        now,
+                        spin_char,
+                        pal,
+                        collapse_finished=False,
+                    )
+                    if len(full_tree) <= max_body:
+                        frame = full_tree + [
+                            "",
+                            format_progress_bar(
+                                done_count, total, now - global_start, pal, spinner_char=spin_char
+                            ),
+                        ]
+                    else:
+                        # Compact viewport: auto-collapse finished stacks and cap active rows
+                        body = build_parallel_compact_frame(
+                            groups,
+                            tasks_by_name,
+                            results_by_name,
+                            name_pad,
+                            now,
+                            spin_char,
+                            max(1, cur_rows - 2),
+                            pal,
+                        )
+                        frame = body + [
+                            format_progress_bar(
+                                done_count, total, now - global_start, pal, spinner_char=spin_char
+                            )
+                        ]
+                    ui.update(lines=frame)
+
+            if not all_done:
+                time.sleep(TICK_INTERVAL)
+
+    ordered_results = [results_by_name[c.name] for c in all_containers if c.name in results_by_name]
+    return ordered_results, time.monotonic() - global_start
+
+
+def build_parser(prog: str, default_action: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=f"Gracefully stop all running Docker containers, then {default_action} the host.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            f"  sudo {prog}                       Stop containers by stack, then {default_action}\n"
+            f"  sudo {prog} quick                 Stop all containers in parallel, then {default_action}\n"
+            f"  sudo {prog} -q -t 15              Emergency parallel stop with 15s max grace period\n"
+            f"  {prog} --dry-run                  Simulate UI & stack order without stopping anything\n"
+            f"  {prog} --dry-run quick            Simulate parallel tree UI without stopping anything\n"
+            f"  {prog} --stop-only --stack media  Cleanly stop a single Compose stack\n"
+            f"  {prog} help                       Show this help message\n"
+        ),
+    )
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        choices=["quick", "help"],
+        help="Optional 'quick' to stop containers in parallel (alias for --quick), or 'help' to show usage.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quick",
+        action="store_true",
+        help="Stop all containers simultaneously (parallel mode, faster for UPS/emergencies).",
+    )
+    parser.add_argument(
+        "-t",
+        "--timeout",
+        type=int,
+        default=None,
+        metavar="SEC",
+        help="Override each container's stop_grace_period with SEC seconds.",
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Simulate the stop sequence using live Docker metadata without stopping containers or powering off.",
+    )
+    parser.add_argument(
+        "--stop-only",
+        action="store_true",
+        help="Stop containers cleanly, then exit without rebooting or shutting down.",
+    )
+    parser.add_argument(
+        "--stack",
+        type=str,
+        default=None,
+        metavar="STACKS",
+        help="Comma-separated Compose stack name(s) to target (only allowed with --dry-run or --stop-only).",
+    )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        metavar="NAMES",
+        help="Comma-separated container name(s) to target (only allowed with --dry-run or --stop-only).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Proceed with power action even if Docker is unreachable or a container fails to stop.",
+    )
+    parser.add_argument(
+        "--plain",
+        action="store_true",
+        help="Use plain timestamped line-by-line output (auto-enabled when stdout is not a TTY).",
+    )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI colors (also honors NO_COLOR environment variable).",
+    )
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    prog = os.path.basename(sys.argv[0]) or "safe-shutdown"
+    action = "reboot" if "reboot" in prog else "shutdown"
+
+    parser = build_parser(prog, action)
+    args = parser.parse_args(argv)
+
+    if args.mode == "help":
+        parser.print_help()
+        return 0
+
+    quick = args.quick or (args.mode == "quick")
+
+    if args.timeout is not None and args.timeout < 0:
+        sys.stderr.write("Error: --timeout must be >= 0.\n")
+        return 2
+
+    if (args.only or args.stack) and not (args.dry_run or args.stop_only):
+        sys.stderr.write("Error: --stack and --only can only be used with --dry-run or --stop-only.\n")
+        return 2
+
+    is_tty = sys.stdout.isatty() and os.environ.get("TERM", "") != "dumb"
+    interactive = is_tty and not args.plain
+    use_color = interactive and not args.no_color and ("NO_COLOR" not in os.environ)
+    pal = Palette(use_color)
+
+    needs_root = not args.dry_run and not args.stop_only
+    if needs_root and os.geteuid() != 0:
+        sys.stderr.write(f"{pal.red}Error: root privileges required. Run with 'sudo {prog}'.{pal.rst}\n")
+        return 1
+
+    # Graceful Ctrl+C / SIGTERM handling
+    cancelled_ref = [False]
+
+    def _on_signal(signum, frame) -> None:
+        cancelled_ref[0] = True
+
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    docker_bin = shutil.which("docker")
+    containers: List[ContainerInfo] = []
+    docker_err: Optional[str] = None
+
+    if docker_bin is None:
+        docker_err = "'docker' executable not found in PATH"
+    else:
+        containers, docker_err = fetch_running_containers(docker_bin)
+
+    if docker_err:
+        sys.stderr.write(f"{pal.red}Error: {docker_err}{pal.rst}\n")
+        if not args.dry_run:
+            write_syslog(prog, syslog.LOG_ERR, f"Docker error: {docker_err}")
+        if args.dry_run or args.stop_only or (not args.force and not quick):
+            if not args.dry_run and not args.stop_only:
+                sys.stderr.write(f"Aborting {action}. Pass --force to proceed anyway.\n")
+            return 1
+        sys.stderr.write(f"{pal.ylw}Warning: proceeding with {action} anyway.{pal.rst}\n")
+
+    if args.stack and containers:
+        available_stacks = {c.stack_name for c in containers}
+        wanted_stacks = {s.strip() for s in args.stack.split(",") if s.strip()}
+        missing_stacks = wanted_stacks - available_stacks
+        if missing_stacks:
+            avail_list = ", ".join(sorted(available_stacks))
+            sys.stderr.write(
+                f"{pal.ylw}Warning: stack(s) not found: {', '.join(sorted(missing_stacks))} "
+                f"(running: {avail_list}){pal.rst}\n"
+            )
+        containers = [c for c in containers if c.stack_name in wanted_stacks]
+
+    if args.only and containers:
+        wanted = {n.strip() for n in args.only.split(",") if n.strip()}
+        present = {c.name for c in containers}
+        missing = wanted - present
+        if missing:
+            sys.stderr.write(
+                f"{pal.ylw}Warning: container(s) not running or not found: {', '.join(sorted(missing))}{pal.rst}\n"
+            )
+        containers = [c for c in containers if c.name in wanted]
+
+    groups = group_into_stacks(containers) if containers else []
+    ordered_containers = [c for g in groups for c in g.containers]
+
+    unless_stopped = [c.name for c in ordered_containers if c.restart_policy == "unless-stopped"]
+
+    results: List[StopResult] = []
+    total_elapsed = 0.0
+
+    if not groups:
+        if not docker_err:
+            msg = "No running Docker containers found."
+            if interactive:
+                sys.stdout.write(f"{pal.ylw}{msg}{pal.rst}\n")
+            else:
+                plain_log(msg)
+    else:
+        assert docker_bin is not None
+        if quick:
+            results, total_elapsed = run_parallel(
+                docker_bin,
+                groups,
+                timeout_override=args.timeout,
+                dry_run=args.dry_run,
+                interactive=interactive,
+                pal=pal,
+                cancelled_ref=cancelled_ref,
+            )
+        else:
+            results, total_elapsed = run_sequential(
+                docker_bin,
+                groups,
+                timeout_override=args.timeout,
+                dry_run=args.dry_run,
+                interactive=interactive,
+                pal=pal,
+                cancelled_ref=cancelled_ref,
+            )
+
+    if cancelled_ref[0]:
+        msg = f"Aborted by user. System {action} cancelled."
+        if interactive:
+            sys.stdout.write(f"\n{pal.ylw}{msg}{pal.rst}\n")
+        else:
+            plain_log(msg)
+        if not args.dry_run:
+            write_syslog(
+                prog,
+                syslog.LOG_NOTICE,
+                f"Aborted by user after stopping {len(results)}/{len(ordered_containers)} containers.",
+            )
+        return 130
+
+    # Summary & diagnostics
+    sigkilled: List[StopResult] = []
+    oomed: List[StopResult] = []
+    failed: List[StopResult] = []
+
+    if ordered_containers:
+        killed = [r for r in results if r.status == "KILLED"]
+        sigkilled = [r for r in killed if r.detail == "SIGKILL"]
+        oomed = [r for r in killed if r.detail != "SIGKILL"]
+        failed = [r for r in results if r.status == "FAIL"]
+
+        if not interactive:
+            plain_log(
+                f"Stopped {len(results) - len(failed)}/{len(ordered_containers)} containers in {format_duration(total_elapsed)}."
+            )
+
+        if not killed and not failed:
+            if interactive:
+                sys.stdout.write(f"{pal.grn}All containers stopped cleanly.{pal.rst}\n")
+        else:
+            if sigkilled:
+                names = ", ".join(r.container.name for r in sigkilled)
+                warn = (
+                    f"Warning: {len(sigkilled)} container{'s' if len(sigkilled) != 1 else ''} "
+                    f"hit SIGKILL ({names}); consider increasing stop_grace_period."
+                )
+                if interactive:
+                    sys.stdout.write(f"{pal.ylw}{warn}{pal.rst}\n")
+                else:
+                    plain_log(warn)
+            if oomed:
+                names = ", ".join(r.container.name for r in oomed)
+                warn = f"Warning: {len(oomed)} container{'s' if len(oomed) != 1 else ''} exited via OOM ({names})."
+                if interactive:
+                    sys.stdout.write(f"{pal.ylw}{warn}{pal.rst}\n")
+                else:
+                    plain_log(warn)
+            if failed:
+                names = ", ".join(r.container.name for r in failed)
+                err = f"Error: {len(failed)} container(s) failed to stop ({names})."
+                if interactive:
+                    sys.stdout.write(f"{pal.red}{err}{pal.rst}\n")
+                else:
+                    plain_log(err)
+                if not args.dry_run and not args.stop_only and not args.force and not quick:
+                    write_syslog(
+                        prog,
+                        syslog.LOG_ERR,
+                        f"Aborting {action}: {len(failed)} container(s) failed to stop ({names}).",
+                    )
+                    sys.stderr.write(f"Aborting {action}. Pass --force to proceed anyway.\n")
+                    return 1
+
+    if unless_stopped and (args.dry_run or action == "reboot"):
+        verb = "uses" if len(unless_stopped) == 1 else "use"
+        note = (
+            f"Note: {', '.join(unless_stopped)} {verb} 'restart: unless-stopped' "
+            "and will NOT auto-start after reboot."
+        )
+        if interactive:
+            sys.stdout.write(f"{pal.dim}{note}{pal.rst}\n")
+        else:
+            plain_log(note)
+
+    mode_str = "quick" if quick else "sequential"
+    clean_cnt = len(results) - len(sigkilled) - len(oomed) - len(failed)
+    log_level = (
+        syslog.LOG_ERR
+        if failed
+        else (syslog.LOG_WARNING if (sigkilled or oomed) else syslog.LOG_INFO)
+    )
+
+    if args.stop_only:
+        if not args.dry_run:
+            write_syslog(
+                prog,
+                log_level,
+                f"stop-only ({mode_str}): {len(results)}/{len(ordered_containers)} processed in "
+                f"{format_duration(total_elapsed)} (ok={clean_cnt}, sigkill={len(sigkilled)}, "
+                f"oom={len(oomed)}, fail={len(failed)}).",
+            )
+        return 0
+
+    power_cmd = (
+        [shutil.which("reboot") or "/usr/sbin/reboot"]
+        if action == "reboot"
+        else [shutil.which("shutdown") or "/usr/sbin/shutdown", "now"]
+    )
+    action_label = "Rebooting..." if action == "reboot" else "Shutting down..."
+
+    if args.dry_run:
+        msg = f"[DRY RUN] Would sync filesystems and execute: {' '.join(power_cmd)}"
+        if interactive:
+            sys.stdout.write(f"{pal.ylw}{msg}{pal.rst}\n")
+        else:
+            plain_log(msg)
+        return 0
+
+    write_syslog(
+        prog,
+        log_level,
+        f"Stopped {len(results) - len(failed)}/{len(ordered_containers)} containers in "
+        f"{format_duration(total_elapsed)} (mode={mode_str}, ok={clean_cnt}, sigkill={len(sigkilled)}, "
+        f"oom={len(oomed)}, fail={len(failed)}); executing {' '.join(power_cmd)}.",
+    )
+
+    try:
+        os.sync()
+    except Exception:
+        pass
+
+    if interactive:
+        sys.stdout.write(f"{pal.ylw}{action_label}{pal.rst}\n")
+        sys.stdout.flush()
+    else:
+        plain_log(f"Executing: {' '.join(power_cmd)}")
+
+    os.execv(power_cmd[0], power_cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
